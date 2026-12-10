@@ -1,4 +1,4 @@
--- init.lua minimo -- PROPUESTA (no aplicada a ~/.config/yazi/)
+-- init.lua minimo -- APLICADA en ~/.config/yazi/ (2026-12-10)
 -- Fecha: 2026-12-10. Ver docs/yazi-superfile-extraction.md §3.
 -- Para aplicar (manual): cp docs/yazi-config/init.lua ~/.config/yazi/init.lua
 --

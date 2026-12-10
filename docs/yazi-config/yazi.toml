@@ -1,12 +1,12 @@
-# yazi.toml — PROPUESTA (no aplicada a ~/.config/yazi/)
+# yazi.toml — APLICADA en ~/.config/yazi/ (2026-12-10)
 # Fecha: 2026-12-10. Rama: audit/yazi-superfile-ember. Ver docs/yazi-superfile-extraction.md.
 # Para aplicar (manual): cp docs/yazi-config/yazi.toml ~/.config/yazi/yazi.toml
 # Sintaxis según el manpage local de Yazi 26.9.1 instalado en esta máquina
-# ([manager], opener con "$@"). Las releases upstream recientes renombraron
+# ([mgr], opener con "$@"). Las releases upstream recientes renombraron
 # [manager] -> [mgr], "$@" -> %s y el MIME de carpeta inode/directory -> folder/*:
 # si Yazi se actualiza en NixOS, migrar esos tres nombres (ver §5 del doc).
 
-[manager]
+[mgr]
 ratio          = [ 2, 3, 4 ]
 sort_by        = "alphabetical"
 sort_sensitive = false
