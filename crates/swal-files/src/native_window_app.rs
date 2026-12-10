@@ -1484,7 +1484,7 @@ mod tests {
 
     #[test]
     fn replace_line_dir_size_and_preview_title_format() {
-        let base = PathBuf::from("/home/test");
+        let base = std::env::temp_dir().join("swal-files-test-home");
         let mut lines = vec![
             "[D] Fotos  --".to_string(),
             "[F] notas.txt  12 B".to_string(),
