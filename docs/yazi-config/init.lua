@@ -1,0 +1,12 @@
+-- init.lua minimo -- APLICADA en ~/.config/yazi/ (2026-12-10)
+-- Fecha: 2026-12-10. Ver docs/yazi-superfile-extraction.md §3.
+-- Para aplicar (manual): cp docs/yazi-config/init.lua ~/.config/yazi/init.lua
+--
+-- Plugin git (opcional, estado de Git como linemode en la lista).
+-- Instalar primero con:
+--   ya pkg add yazi-rs/plugins:git
+-- Requiere ademas registrar el fetcher en yazi.toml:
+--   [[plugin.prepend_fetchers]] url = "*"  run = "git" group = "git"
+--   [[plugin.prepend_fetchers]] url = "*/" run = "git" group = "git"
+-- Descomentar solo despues de instalar el plugin:
+-- require("git"):setup({ order = 1500 })
