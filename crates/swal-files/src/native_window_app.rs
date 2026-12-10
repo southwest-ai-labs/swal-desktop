@@ -29,12 +29,11 @@ use smithay_client_toolkit::{
         },
         WaylandSurface,
     },
-    shm::{Shm, ShmHandler},
+    shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
-use smithay_client_toolkit::shell::xdg::XdgSurface;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 
@@ -71,13 +70,14 @@ pub fn run_native_window() {
     window.commit();
 
     let session = load_session();
+    let home = home_path();
     let start_path = session
         .tabs
         .iter()
         .find(|t| t.id == session.active_tab_id)
         .map(|t| PathBuf::from(&t.path))
         .filter(|p| p.exists())
-        .unwrap_or_else(home_path);
+        .unwrap_or_else(|| home.clone());
 
     let cfg_dual = crate::config::FileManagerConfig::load().dual_pane_enabled;
     let mut app = SwalFilesApp {
@@ -87,6 +87,8 @@ pub fn run_native_window() {
         shm,
         window,
         pool: None,
+        buffer: None,
+        frame_pending: false,
         width: 1024,
         height: 720,
         configured: false,
@@ -106,21 +108,30 @@ pub fn run_native_window() {
         active_is_right: false,
         split_ratio: 0.5,
         font,
+        home,
+        pins: Vec::new(),
+        drives: Vec::new(),
+        preview_path: None,
+        preview_is_dir: false,
+        preview_lines: Vec::new(),
         _dummy: (),
     };
+    // Populates items, plus the sidebar/preview caches used by draw_frame
+    // (config load, disk scan and preview reads happen here, not per frame).
     app.reload_dir();
 
     let pid = std::process::id();
     let _ = std::fs::write("/tmp/swal-files.pid", pid.to_string());
     let _ = std::fs::write("/tmp/swal_files_visible.flag", "1");
 
-    // Initial blank frame so the window maps even before configure arrives
-    app.draw_frame();
+    // No initial draw_frame: it returned early while `!configured` (dead
+    // code, audit D1). The first configure sets `redraw`; the loop below
+    // presents only when configured and no frame callback is outstanding,
+    // so redraws are paced by the compositor vsync instead of spinning.
     event_queue.blocking_dispatch(&mut app).unwrap();
     while !app.exit {
-        if app.redraw {
-            app.draw_frame();
-            app.redraw = false;
+        if app.redraw && !app.frame_pending {
+            app.draw_frame(&qh);
         }
         event_queue.blocking_dispatch(&mut app).unwrap();
     }
@@ -192,7 +203,13 @@ struct SwalFilesApp {
     output_state: OutputState,
     shm: Shm,
     window: Window,
-    pool: Option<smithay_client_toolkit::shm::slot::SlotPool>,
+    pool: Option<SlotPool>,
+    /// Retained across frames until the compositor releases it (wl_buffer
+    /// release clears the slot's active flag in sctk's BufferData). Dropping
+    /// it while active marks it destroy-on-release instead of freeing early.
+    buffer: Option<smithay_client_toolkit::shm::slot::Buffer>,
+    /// A wl_surface.frame callback is outstanding for the last commit.
+    frame_pending: bool,
     width: u32,
     height: u32,
     configured: bool,
@@ -213,6 +230,14 @@ struct SwalFilesApp {
     active_is_right: bool,
     split_ratio: f32,
     font: FontArc,
+    // Caches refreshed on scan/reload/selection change, never per frame
+    // (audit D7). `home` avoids repeated dirs::home_dir() lookups in draw.
+    home: PathBuf,
+    pins: Vec<(String, PathBuf)>,
+    drives: Vec<(String, u8)>,
+    preview_path: Option<PathBuf>,
+    preview_is_dir: bool,
+    preview_lines: Vec<String>,
     _dummy: (),
 }
 
@@ -240,8 +265,101 @@ impl SwalFilesApp {
             self.right_selected = 0;
             self.right_scroll = 0;
         }
+        // Scan-time caches: config pins, disk meters and preview content are
+        // refreshed here (event/scan path), so draw_frame does no disk I/O.
+        self.refresh_sidebar_cache();
+        self.refresh_preview_cache();
         self.redraw = true;
     }
+
+    fn refresh_sidebar_cache(&mut self) {
+        let cfg = FileManagerConfig::load();
+        self.pins = if cfg.pinned_locations.is_empty() {
+            vec![
+                ("📌 Home".to_string(), self.home.clone()),
+                ("📁 Descargas".to_string(), self.home.join("Descargas")),
+                ("📁 Documentos".to_string(), self.home.join("Documentos")),
+            ]
+        } else {
+            cfg.pinned_locations
+                .iter()
+                .map(|p| (format!("{} {}", p.icon, p.name), p.path.clone()))
+                .collect()
+        };
+        self.drives = DiskUsageScanner::new()
+            .scan_mounted_drives()
+            .iter()
+            .take(2)
+            .map(|d| (d.mount_point.clone(), (d.used_percentage as u8).min(100)))
+            .collect();
+    }
+
+    fn desired_preview_path(&self) -> Option<PathBuf> {
+        let name = self.raw_name(self.active_selected())?;
+        let base = if self.dual_enabled && self.active_is_right {
+            &self.right_path
+        } else {
+            &self.current_path
+        };
+        Some(base.join(&name))
+    }
+
+    /// Fill the preview cache if the selection now points elsewhere.
+    /// Cache hits (the per-frame common case) do no I/O: only a path join
+    /// and comparison against the cached path.
+    fn ensure_preview_cache(&mut self) {
+        if self.preview_path != self.desired_preview_path() {
+            self.refresh_preview_cache();
+        }
+    }
+
+    fn refresh_preview_cache(&mut self) {
+        let Some(p) = self.desired_preview_path() else {
+            self.preview_path = None;
+            self.preview_is_dir = false;
+            self.preview_lines.clear();
+            return;
+        };
+        let is_dir = p.is_dir();
+        let mut lines: Vec<String> = Vec::new();
+        if is_dir {
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for e in entries.flatten().take(20) {
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    let is_d = e.path().is_dir();
+                    lines.push(format!("{} {}", if is_d { "📁" } else { "📄" }, fname));
+                }
+                if lines.is_empty() {
+                    lines.push("(vacía)".to_string());
+                }
+            }
+        } else if let Ok(md) = std::fs::metadata(&p) {
+            if md.len() > 512 * 1024 {
+                lines.push(format!("(archivo grande {:.1} MB — sin preview)", md.len() as f64 / 1024.0 / 1024.0));
+            } else if let Ok(content) = std::fs::read_to_string(&p) {
+                lines = content
+                    .lines()
+                    .take(50)
+                    .map(|l| {
+                        if l.chars().count() > 80 {
+                            format!("{}…", l.chars().take(80).collect::<String>())
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    lines.push("(archivo vacío)".to_string());
+                }
+            } else {
+                lines.push("(binario — sin preview de texto)".to_string());
+            }
+        }
+        self.preview_path = Some(p);
+        self.preview_is_dir = is_dir;
+        self.preview_lines = lines;
+    }
+
     fn toggle_dual(&mut self) {
         self.dual_enabled = !self.dual_enabled;
         if self.dual_enabled && self.right_items.is_empty() {
@@ -312,7 +430,7 @@ impl SwalFilesApp {
         }
     }
 
-    fn draw_frame(&mut self) {
+    fn draw_frame(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured {
             return;
         }
@@ -320,6 +438,9 @@ impl SwalFilesApp {
         if w == 0 || h == 0 {
             return;
         }
+        // Zero disk I/O on cache hits: preview refreshes only when the
+        // selection moved since the last fill (see refresh_preview_cache).
+        self.ensure_preview_cache();
         let mut buf: Vec<u32> = vec![BG; w * h];
 
         // Layout
@@ -331,18 +452,9 @@ impl SwalFilesApp {
         // Sidebar
         fill_rect(&mut buf, w, h, 0, 0, sidebar_w, h, ELEVATED);
         let mut y = 24;
-        // Pinned locations from config (fallback to sensible defaults si config vacía)
-        let cfg = FileManagerConfig::load();
-        let pins = if cfg.pinned_locations.is_empty() {
-            vec![
-                ("📌 Home".to_string(), home_path(), "🏠".to_string()),
-                ("📁 Descargas".to_string(), home_path().join("Descargas"), "⬇".to_string()),
-                ("📁 Documentos".to_string(), home_path().join("Documentos"), "📄".to_string()),
-            ]
-        } else {
-            cfg.pinned_locations.iter().map(|p| (format!("{} {}", p.icon, p.name), p.path.clone(), p.icon.clone())).collect()
-        };
-        for (label, target, _icon) in pins.iter().take(6) {
+        // Pinned locations from the scan-time cache (config loaded on
+        // reload, not per frame — audit D7).
+        for (label, target) in self.pins.iter().take(6) {
             let is_current = &self.current_path == target;
             if is_current {
                 fill_rect(&mut buf, w, h, 0, y - 4, 4, 20, ACCENT);
@@ -353,10 +465,10 @@ impl SwalFilesApp {
             y += 24;
         }
         y += 12;
-        // Disk meters (hasta 2 unidades)
-        for drive in DiskUsageScanner::new().scan_mounted_drives().iter().take(2) {
-            let pct = drive.used_percentage as u8;
-            let label = format!("🖴 {} {}%", drive.mount_point, pct);
+        // Disk meters (hasta 2 unidades) from the scan-time cache.
+        for (mount_point, pct) in self.drives.iter().take(2) {
+            let pct = *pct;
+            let label = format!("🖴 {} {}%", mount_point, pct);
             draw_text(&mut buf, w, h, &self.font, 11.0, 12, y, &label, TEXT_DIM, false);
             fill_rect(&mut buf, w, h, 12, y + 14, sidebar_w - 24, 6, SELECTED);
             let bar_color = if pct > 90 { 0xFFEF4444 } else if pct > 75 { 0xFFF59E0B } else { SUCCESS };
@@ -367,7 +479,7 @@ impl SwalFilesApp {
 
         // Content header — breadcrumbs with ellipses si path largo
         let path_str = self.current_path.to_string_lossy().to_string();
-        let home_str = home_path().to_string_lossy().to_string();
+        let home_str = self.home.to_string_lossy().to_string();
         let display_path = if path_str.starts_with(&home_str) {
             path_str.replacen(&home_str, "~", 1)
         } else {
@@ -490,42 +602,17 @@ impl SwalFilesApp {
         draw_text(&mut buf, w, h, &self.font, 13.0, content_x + content_w + 12, 10, "Vista Previa", TEXT_DIM, false);
         let active_sel = self.active_selected();
         if let Some(name) = self.raw_name(active_sel) {
-            let base = if self.dual_enabled && self.active_is_right { &self.right_path } else { &self.current_path };
-            let p = base.join(&name);
-            // Header preview: nombre + tipo
-            let preview_title = if p.is_dir() { format!("📁 {}/", name) } else { format!("📄 {}", name) };
+            // Header preview: nombre + tipo (tipo e índice desde la caché
+            // llenada en refresh_preview_cache, sin stat/read por frame).
+            let preview_title = if self.preview_is_dir { format!("📁 {}/", name) } else { format!("📄 {}", name) };
             draw_text_trunc(&mut buf, w, h, &self.font, 12.0, content_x + content_w + 12, 28, &preview_title, TEXT, true, preview_w - 24);
-            let mut lines: Vec<String> = Vec::new();
-            if p.is_dir() {
-                // Listar contenido dir (max 20 entries)
-                if let Ok(entries) = std::fs::read_dir(&p) {
-                    for e in entries.flatten().take(20) {
-                        let fname = e.file_name().to_string_lossy().to_string();
-                        let is_d = e.path().is_dir();
-                        lines.push(format!("{} {}", if is_d { "📁" } else { "📄" }, fname));
-                    }
-                    if lines.is_empty() { lines.push("(vacía)".to_string()); }
-                }
-            } else if let Ok(md) = std::fs::metadata(&p) {
-                if md.len() > 512*1024 {
-                    lines.push(format!("(archivo grande {:.1} MB — sin preview)", md.len() as f64 / 1024.0/1024.0));
-                } else if let Ok(content) = std::fs::read_to_string(&p) {
-                    lines = content.lines().take(50).map(|l| {
-                        // Truncar líneas muy largas
-                        if l.len() > 80 { format!("{}…", &l[..80]) } else { l.to_string() }
-                    }).collect();
-                    if lines.is_empty() { lines.push("(archivo vacío)".to_string()); }
-                } else {
-                    lines.push("(binario — sin preview de texto)".to_string());
-                }
-            }
             let mut py = 48;
-            for (i, line) in lines.iter().enumerate() {
+            for (i, line) in self.preview_lines.iter().enumerate() {
                 if py + 15 > h || i > 55 {
                     break;
                 }
                 // Solo numerar si es preview de texto (no dir)
-                let display = if p.is_dir() { line.clone() } else { format!("{:>3} │ {}", i + 1, line) };
+                let display = if self.preview_is_dir { line.clone() } else { format!("{:>3} │ {}", i + 1, line) };
                 draw_text_trunc(&mut buf, w, h, &self.font, 11.0, content_x + content_w + 12, py, &display, TEXT_DIM, false, preview_w - 24);
                 py += 15;
             }
@@ -545,7 +632,12 @@ impl SwalFilesApp {
             TEXT_DIM, false,
         );
 
-        // Present via wl_shm — pool resize handled for Hyprland dynamic configure
+        // Present via wl_shm. The Buffer is retained in `self.buffer` until
+        // the server releases it (sctk BufferData clears the slot's active
+        // flag on wl_buffer.release); dropping the wrapper while active
+        // only marks destroy-on-release. If canvas() returns None the
+        // previous buffer is still in use, so allocate a second one
+        // (double-buffering, as in sctk's simple_window example).
         let (w32, h32) = (w as i32, h as i32);
         let stride = w32 * 4;
         let needed = w * h * 4;
@@ -555,13 +647,25 @@ impl SwalFilesApp {
             }
             existing
         } else {
-            smithay_client_toolkit::shm::slot::SlotPool::new(needed, &self.shm).expect("pool")
+            SlotPool::new(needed, &self.shm).expect("pool")
         };
-        let buffer = pool
-            .create_buffer(w32, h32, stride, wl_shm::Format::Argb8888)
-            .expect("create buffer")
-            .0;
-        if let Some(canvas) = pool.canvas(&buffer) {
+        let mut buffer = match self.buffer.take() {
+            Some(existing) if existing.height() == h32 && existing.stride() == stride => existing,
+            _ => pool
+                .create_buffer(w32, h32, stride, wl_shm::Format::Argb8888)
+                .expect("create buffer")
+                .0,
+        };
+        {
+            let canvas = match pool.canvas(&buffer) {
+                Some(canvas) => canvas,
+                None => {
+                    let (second, canvas) =
+                        pool.create_buffer(w32, h32, stride, wl_shm::Format::Argb8888).expect("create buffer");
+                    buffer = second;
+                    canvas
+                }
+            };
             for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(buf.iter()) {
                 let px = *src;
                 // Argb8888 little-endian: memory order B,G,R,A (0xAARRGGBB)
@@ -571,10 +675,19 @@ impl SwalFilesApp {
                 dst[3] = ((px >> 24) & 0xFF) as u8; // A
             }
         }
-        buffer.attach_to(self.window.wl_surface()).expect("attach");
         self.window.wl_surface().damage_buffer(0, 0, w32, h32);
+        // Request the frame callback for the commit below (canonical sctk
+        // order: the request must precede the commit on the wire to be
+        // tied to that presentation). CompositorHandler::frame clears
+        // `frame_pending` and redraws only if new work arrived, pacing
+        // repaint to vsync without a damage-less commit loop.
+        self.window.wl_surface().frame(qh, self.window.wl_surface().clone());
+        self.frame_pending = true;
+        buffer.attach_to(self.window.wl_surface()).expect("attach");
         self.window.commit();
+        self.buffer = Some(buffer);
         self.pool = Some(pool);
+        self.redraw = false;
     }
 
     fn save_current_path(&self) {
@@ -654,7 +767,7 @@ fn draw_text_trunc(
                 if cov <= 0.0 {
                     return;
                 }
-                let xx = x as i32 + ox + gx as i32;
+                let xx = cx as i32 + ox + gx as i32;
                 let yy = y as i32 + oy + gy as i32;
                 if xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
                     let idx = (yy as usize) * w + (xx as usize);
@@ -697,7 +810,12 @@ impl CompositorHandler for SwalFilesApp {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if self.redraw && !self.exit {
+            self.draw_frame(qh);
+        }
+    }
     fn surface_enter(
         &mut self,
         _: &Connection,
@@ -849,14 +967,23 @@ impl WindowHandler for SwalFilesApp {
         self.save_current_path();
         self.exit = true;
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, serial: u32) {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _serial: u32) {
+        // No ack_configure here: sctk's xdg window already acknowledges the
+        // serial before invoking this handler (audit D6, double ack on wire).
         if let (Some(w), Some(h)) = (configure.new_size.0, configure.new_size.1) {
-            self.width = w.get().max(200);
-            self.height = h.get().max(200);
+            let (w, h) = (w.get().max(200), h.get().max(200));
+            if w != self.width || h != self.height {
+                self.width = w;
+                self.height = h;
+                // Invalidate pool/buffer on resize (audit D5): the old slot
+                // may be undersized or still active under the old geometry.
+                // Dropped buffers destroy on wl_buffer.release if active.
+                self.buffer = None;
+                self.pool = None;
+            }
         }
         self.configured = true;
         self.redraw = true;
-        self.window.xdg_surface().ack_configure(serial);
     }
 }
 
@@ -916,3 +1043,27 @@ delegate_pointer!(SwalFilesApp);
 delegate_shm!(SwalFilesApp);
 delegate_xdg_shell!(SwalFilesApp);
 delegate_xdg_window!(SwalFilesApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_text_advances_per_glyph() {
+        // Skip (not fail) on hosts without a DejaVu font: load_font searches
+        // fc-match / system / /nix/store paths and panics when none exist.
+        // Where a font exists (dev host, CI runners) the assertion runs.
+        let font = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_font)) {
+            Ok(font) => font,
+            Err(_) => return,
+        };
+        let (w, h) = (200usize, 20usize);
+        let mut buf = vec![BG; w * h];
+        draw_text(&mut buf, w, h, &font, 14.0, 10, 2, "WWWW", TEXT, false);
+        // Regression (audit §2.3): glyphs were drawn at origin `x` instead of
+        // the advancing pen `cx`, collapsing the whole string into the first
+        // cell. Later glyphs must paint well past x + first-cell width.
+        let painted_beyond_first_cell = (30..80).any(|x| (0..h).any(|y| buf[y * w + x] != BG));
+        assert!(painted_beyond_first_cell, "glyphs collapsed into the first cell");
+    }
+}
