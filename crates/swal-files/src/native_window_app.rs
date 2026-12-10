@@ -46,14 +46,52 @@ use crate::session::{load_session, save_session, TabState};
 use crate::storage::DiskUsageScanner;
 
 // ── SWAL edge-hive dark palette (source of truth: @swal/ui tokens) ──────
-const BG: u32 = 0xFF020617; // deep slate
-const ELEVATED: u32 = 0xFF0F172A; // card surface
-const ACCENT: u32 = 0xFF06B6D4; // cyan
-const SUCCESS: u32 = 0xFF10B981;
-const TEXT: u32 = 0xFFF1F5F9;
-const TEXT_DIM: u32 = 0xFF64748B;
-const SELECTED: u32 = 0xFF1E293B;
-const DIR_COLOR: u32 = 0xFF60CDFF;
+const BG: u32 = 0xFF020617; // deep slate canvas
+const ELEVATED: u32 = 0xFF0F172A; // sidebar / preview / status bar surface
+const SURFACE_HEADER: u32 = 0xFF0B1222; // subtle header surface
+const BORDER: u32 = 0xFF1E293B; // 1px hairline divider
+const ACCENT: u32 = 0xFF06B6D4; // single primary cyan accent
+const SUCCESS: u32 = 0xFF10B981; // disk meter ok
+const WARNING: u32 = 0xFFF59E0B; // disk meter > 75%
+const DANGER: u32 = 0xFFEF4444; // disk meter > 90%
+const TEXT: u32 = 0xFFF1F5F9; // primary text
+const TEXT_DIM: u32 = 0xFF94A3B8; // secondary text
+const TEXT_MUTED: u32 = 0xFF64748B; // hints, section labels, placeholders
+const SELECTED: u32 = 0xFF1E293B; // active selection fill
+const SELECTED_INACTIVE: u32 = 0xFF111C30; // inactive dual-pane selection fill
+const DIR_COLOR: u32 = 0xFF7DD3FC; // directory tint aligned with cyan accent
+
+// ── Unified spacing & typography scale (4px base grid) ──────────────────
+const SPACE_XS: usize = 4;
+const SPACE_SM: usize = 8;
+const SPACE_MD: usize = 12;
+const SPACE_LG: usize = 16;
+
+const BORDER_W: usize = 1;
+const FOCUS_BAR_W: usize = 3;
+const DUAL_DIVIDER_W: usize = 2;
+const DUAL_ACTIVE_BAR_H: usize = 2;
+
+const HEADER_H: usize = 56;
+const STATUS_BAR_H: usize = 30;
+const ROW_H: usize = 28;
+const SIDEBAR_ROW_H: usize = 28;
+const PREVIEW_LINE_H: usize = 17;
+const DISK_BAR_H: usize = 6;
+const DISK_ROW_H: usize = 36;
+const DUAL_LABEL_H: usize = 22;
+
+const SIDEBAR_RATIO: f32 = 0.19;
+const SIDEBAR_MIN_W: f32 = 164.0;
+const PREVIEW_RATIO: f32 = 0.28;
+const DUAL_PANE_MIN_W: usize = 120;
+const SIZE_COL_W: usize = 76;
+
+const FONT_HEADER: f32 = 15.0;
+const FONT_BODY: f32 = 13.0;
+const FONT_STATUS: f32 = 12.0;
+const FONT_HINT: f32 = 11.5;
+const FONT_LABEL: f32 = 10.5;
 
 /// Folder-size budget per main-loop slice (entries visited between
 /// dispatches). At vsync pace (~60 slices/s) that is ~12k entries/s of
@@ -255,8 +293,8 @@ fn replace_line_dir_size(lines: &mut [String], base: &Path, root: &Path, formatt
 
 /// Preview header for a focused folder once its size resolved (Superfile
 /// folder-size-on-focus pattern): total + recursive item count.
-fn preview_dir_title(name: &str, size: &FolderSize) -> String {
-    format!("📁 {}/  ·  {}  ·  {} ítems", name, format_size(size.bytes, false), size.count)
+fn preview_dir_meta(size: &FolderSize) -> String {
+    format!("{} · {} ítems", format_size(size.bytes, false), size.count)
 }
 
 pub fn run_native_window() {
@@ -733,203 +771,690 @@ impl SwalFilesApp {
         let mut buf: Vec<u32> = vec![BG; w * h];
 
         // Layout
-        let sidebar_w = ((w as f32) * 0.18).max(140.0) as usize;
-        let preview_w = ((w as f32) * 0.28) as usize;
-        let content_x = sidebar_w;
-        let content_w = w - sidebar_w - preview_w;
+        let (sidebar_w, preview_w, content_x, content_w) = layout_metrics(w);
+        let body_h = h.saturating_sub(STATUS_BAR_H);
+        let preview_x = content_x + content_w;
 
-        // Sidebar
-        fill_rect(&mut buf, w, h, 0, 0, sidebar_w, h, ELEVATED);
-        let mut y = 24;
-        // Pinned locations from the scan-time cache (config loaded on
-        // reload, not per frame — audit D7).
-        for (label, target) in self.pins.iter().take(6) {
-            let is_current = &self.current_path == target;
-            if is_current {
-                fill_rect(&mut buf, w, h, 0, y - 4, 4, 20, ACCENT);
-                fill_rect(&mut buf, w, h, 4, y - 4, sidebar_w - 4, 20, SELECTED);
-            }
-            let color = if is_current { TEXT } else { TEXT_DIM };
-            draw_text(&mut buf, w, h, &self.font, 13.0, 12, y, label, color, is_current);
-            y += 24;
-        }
-        y += 12;
-        // Disk meters (hasta 2 unidades) from the scan-time cache.
-        for (mount_point, pct) in self.drives.iter().take(2) {
-            let pct = *pct;
-            let label = format!("🖴 {} {}%", mount_point, pct);
-            draw_text(&mut buf, w, h, &self.font, 11.0, 12, y, &label, TEXT_DIM, false);
-            fill_rect(&mut buf, w, h, 12, y + 14, sidebar_w - 24, 6, SELECTED);
-            let bar_color = if pct > 90 { 0xFFEF4444 } else if pct > 75 { 0xFFF59E0B } else { SUCCESS };
-            fill_rect(&mut buf, w, h, 12, y + 14, ((sidebar_w - 24) as f32 * (pct as f32 / 100.0)) as usize, 6, bar_color);
-            y += 28;
-        }
-        draw_text(&mut buf, w, h, &self.font, 11.0, 12, h - 22, "SWAL Files — EWW fallback SUPER+E", ACCENT, false);
+        // ── Sidebar ──────────────────────────────────────────────────────
+        fill_rect(&mut buf, w, h, 0, 0, sidebar_w, body_h, ELEVATED);
+        fill_rect(&mut buf, w, h, 0, 0, sidebar_w, HEADER_H, SURFACE_HEADER);
+        fill_rect(&mut buf, w, h, 0, HEADER_H.saturating_sub(BORDER_W), sidebar_w, BORDER_W, BORDER);
+        fill_rect(&mut buf, w, h, sidebar_w.saturating_sub(BORDER_W), 0, BORDER_W, body_h, BORDER);
 
-        // Content header — breadcrumbs with ellipses si path largo
-        let path_str = self.current_path.to_string_lossy().to_string();
-        let home_str = self.home.to_string_lossy().to_string();
-        let display_path = if path_str.starts_with(&home_str) {
-            path_str.replacen(&home_str, "~", 1)
-        } else {
-            path_str
-        };
-        // Header: icono carpeta + path truncado + hint
-        let header_label = format!("📂 {}  ·  {} items", display_path, self.items.len());
         draw_text_trunc(
-            &mut buf, w, h, &self.font, 14.0, content_x + 12, 10,
-            &header_label,
-            TEXT, true, content_w - 24,
+            &mut buf,
+            w,
+            h,
+            &self.font,
+            FONT_HEADER,
+            SPACE_MD,
+            text_baseline(SPACE_SM, HEADER_H.saturating_sub(SPACE_LG), FONT_HEADER),
+            "SWAL Files",
+            ACCENT,
+            true,
+            sidebar_w.saturating_sub(SPACE_MD * 2),
         );
-        // Sub-header hint + dual-pane status
-        let dual_hint = if self.dual_enabled {
-            let left_name = self.current_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
-            let right_name = self.right_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
-            format!("⮜ H atrás  ⮝ abrir  ·  TAB pane  ·  d dual  ·  L {}  R {}", left_name, right_name)
-        } else {
-            "⮜ H atrás  ⮝ L/Enter abrir  ·  r recargar  ·  d dual-pane  ·  TAB switch".to_string()
-        };
-        draw_text(&mut buf, w, h, &self.font, 11.0, content_x + 12, 28, &dual_hint, TEXT_DIM, false);
 
-        // File list — single-pane o dual-pane split
-        let row_h = 24usize;
-        let list_top = 42usize;
-        let visible_rows = (h.saturating_sub(list_top + 24)) / row_h;
-        if self.dual_enabled {
-            // Dual-pane: split content_w
-            let divider = 2usize;
-            let left_w = ((content_w as f32 * self.split_ratio) as usize).max(100);
-            let right_w = content_w.saturating_sub(left_w + divider);
-            let left_x = content_x;
-            let right_x = content_x + left_w + divider;
-            // Divider
-            fill_rect(&mut buf, w, h, left_x + left_w, list_top - 10, divider, h - list_top + 10, SELECTED);
-            // Active pane highlight border top
-            let active_color = ACCENT;
-            if self.active_is_right {
-                fill_rect(&mut buf, w, h, right_x, list_top - 10, right_w, 2, active_color);
-            } else {
-                fill_rect(&mut buf, w, h, left_x, list_top - 10, left_w, 2, active_color);
+        let mut y = HEADER_H + SPACE_MD;
+        draw_text_trunc(
+            &mut buf,
+            w,
+            h,
+            &self.font,
+            FONT_LABEL,
+            SPACE_MD,
+            text_baseline(y, SPACE_LG, FONT_LABEL),
+            "LUGARES",
+            TEXT_MUTED,
+            true,
+            sidebar_w.saturating_sub(SPACE_MD * 2),
+        );
+        y += SPACE_LG + SPACE_XS;
+
+        // Pinned locations from the scan-time cache (config loaded on
+        // reload, not per frame — audit D7). Strip heterogeneous emoji prefixes
+        // at draw time so every pin shares one crisp DejaVuSans glyph style.
+        let active_dir = if self.dual_enabled && self.active_is_right {
+            &self.right_path
+        } else {
+            &self.current_path
+        };
+        for (label, target) in self.pins.iter().take(6) {
+            if y + SIDEBAR_ROW_H > body_h {
+                break;
             }
-            // Helper to draw one pane
-            let mut draw_pane = |_pane_right: bool, pane_x: usize, pane_w: usize, items: &Vec<String>, sel: usize, scroll: usize, is_active: bool| {
-                let mut yy = list_top;
-                for i in scroll..items.len().min(scroll + visible_rows) {
-                    let is_sel = i == sel && is_active;
-                    if is_sel {
-                        fill_rect(&mut buf, w, h, pane_x, yy - 2, pane_w, row_h, SELECTED);
-                    }
-                    if let Some(line) = items.get(i) {
-                        let is_dir = line.starts_with("[D]");
-                        let color = if is_sel { ACCENT } else if is_dir { DIR_COLOR } else { TEXT };
-                        let name_part = line.strip_prefix("[D] ").or_else(|| line.strip_prefix("[F] ")).unwrap_or(line);
-                        let icon = if is_dir { "📁 " } else {
-                            if name_part.ends_with(".rs") || name_part.ends_with(".toml") || name_part.ends_with(".nix") { "🦀 " }
-                            else if name_part.ends_with(".md") { "📝 " }
-                            else if name_part.ends_with(".json") { "📋 " }
-                            else { "📄 " }
-                        };
-                        let pretty = format!("{}{}", icon, name_part);
-                        draw_text_trunc(&mut buf, w, h, &self.font, 12.0, pane_x + 8, yy + 4, &pretty, color, is_sel, pane_w - 16);
-                    }
-                    yy += row_h;
+            let is_current = active_dir == target;
+            if is_current {
+                fill_rect(&mut buf, w, h, 0, y, sidebar_w.saturating_sub(BORDER_W), SIDEBAR_ROW_H, SELECTED);
+                fill_rect(&mut buf, w, h, 0, y, FOCUS_BAR_W, SIDEBAR_ROW_H, ACCENT);
+            }
+            let glyph = if is_current { "▸" } else { "▪" };
+            let glyph_color = if is_current { ACCENT } else { TEXT_MUTED };
+            let label_color = if is_current { TEXT } else { TEXT_DIM };
+            let baseline = text_baseline(y, SIDEBAR_ROW_H, FONT_BODY);
+            draw_text(&mut buf, w, h, &self.font, FONT_BODY, SPACE_MD, baseline, glyph, glyph_color, is_current);
+            let clean_label = strip_leading_icon(label);
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_BODY,
+                SPACE_MD + SPACE_LG,
+                baseline,
+                clean_label,
+                label_color,
+                is_current,
+                sidebar_w.saturating_sub(SPACE_MD * 2 + SPACE_LG),
+            );
+            y += SIDEBAR_ROW_H;
+        }
+
+        // Disk meters (hasta 2 unidades) from the scan-time cache.
+        if !self.drives.is_empty() && y + SPACE_LG + DISK_ROW_H <= body_h {
+            y += SPACE_SM;
+            fill_rect(&mut buf, w, h, SPACE_MD, y, sidebar_w.saturating_sub(SPACE_MD * 2), BORDER_W, BORDER);
+            y += SPACE_MD;
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_LABEL,
+                SPACE_MD,
+                text_baseline(y, SPACE_LG, FONT_LABEL),
+                "DISCOS",
+                TEXT_MUTED,
+                true,
+                sidebar_w.saturating_sub(SPACE_MD * 2),
+            );
+            y += SPACE_LG + SPACE_XS;
+
+            let bar_w = sidebar_w.saturating_sub(SPACE_MD * 2);
+            for (mount_point, pct) in self.drives.iter().take(2) {
+                if y + DISK_ROW_H > body_h {
+                    break;
                 }
+                let pct = *pct;
+                let pct_str = format!("{}%", pct);
+                let pct_w = measure_text_w(&self.font, FONT_HINT, false, &pct_str);
+                let label_baseline = text_baseline(y, SPACE_LG, FONT_HINT);
+                let mount_max_w = bar_w.saturating_sub(pct_w + SPACE_SM);
+                draw_text_trunc(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_HINT,
+                    SPACE_MD,
+                    label_baseline,
+                    mount_point,
+                    TEXT_DIM,
+                    false,
+                    mount_max_w,
+                );
+                draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_HINT,
+                    SPACE_MD + bar_w.saturating_sub(pct_w),
+                    label_baseline,
+                    &pct_str,
+                    TEXT_MUTED,
+                    false,
+                );
+                let bar_y = y + SPACE_LG + SPACE_XS;
+                fill_rect(&mut buf, w, h, SPACE_MD, bar_y, bar_w, DISK_BAR_H, SELECTED);
+                let bar_color = if pct > 90 {
+                    DANGER
+                } else if pct > 75 {
+                    WARNING
+                } else {
+                    SUCCESS
+                };
+                let fill_w = ((bar_w as f32) * (pct as f32 / 100.0)) as usize;
+                fill_rect(&mut buf, w, h, SPACE_MD, bar_y, fill_w, DISK_BAR_H, bar_color);
+                y += DISK_ROW_H;
+            }
+        }
+
+        // ── Content Header (breadcrumb + count primary, hints secondary) ─
+        fill_rect(&mut buf, w, h, content_x, 0, content_w, HEADER_H, SURFACE_HEADER);
+        fill_rect(&mut buf, w, h, content_x, HEADER_H.saturating_sub(BORDER_W), content_w, BORDER_W, BORDER);
+
+        let display_path = format_display_path(active_dir, &self.home);
+        let active_count = self.active_items().len();
+        let count_label = if active_count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{} items", active_count)
+        };
+        let count_w = measure_text_w(&self.font, FONT_STATUS, false, &count_label);
+        let primary_baseline = text_baseline(SPACE_SM, 22, FONT_HEADER);
+        let path_max_w = content_w.saturating_sub(SPACE_LG * 2 + count_w + SPACE_MD);
+        draw_text_trunc(
+            &mut buf,
+            w,
+            h,
+            &self.font,
+            FONT_HEADER,
+            content_x + SPACE_LG,
+            primary_baseline,
+            &display_path,
+            TEXT,
+            true,
+            path_max_w,
+        );
+        if content_w > count_w + SPACE_LG * 2 {
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_STATUS,
+                content_x + content_w.saturating_sub(SPACE_LG + count_w),
+                primary_baseline,
+                &count_label,
+                ACCENT,
+                false,
+            );
+        }
+
+        let header_hint = if self.dual_enabled {
+            let left_name = self
+                .current_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let right_name = self
+                .right_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            format!(
+                "Dual  L: {}  ·  R: {}  ·  Tab cambiar  ·  s sincronizar  ·  d simple",
+                left_name, right_name
+            )
+        } else {
+            "h subir  ·  l/Enter abrir  ·  r recargar  ·  d dual-pane".to_string()
+        };
+        draw_text_trunc(
+            &mut buf,
+            w,
+            h,
+            &self.font,
+            FONT_HINT,
+            content_x + SPACE_LG,
+            text_baseline(HEADER_H.saturating_sub(24), 18, FONT_HINT),
+            &header_hint,
+            TEXT_MUTED,
+            false,
+            content_w.saturating_sub(SPACE_LG * 2),
+        );
+
+        // ── File list — single-pane o dual-pane split ────────────────────
+        let list_top = if self.dual_enabled {
+            HEADER_H + DUAL_LABEL_H
+        } else {
+            HEADER_H + SPACE_XS
+        };
+        let visible_rows = body_h.saturating_sub(list_top).max(ROW_H) / ROW_H;
+
+        let draw_row = |buf: &mut [u32],
+                        pane_x: usize,
+                        pane_w: usize,
+                        yy: usize,
+                        line: &str,
+                        is_dir: bool,
+                        is_sel: bool,
+                        is_active_pane: bool| {
+            let focused_sel = is_sel && is_active_pane;
+            if focused_sel {
+                fill_rect(buf, w, h, pane_x, yy, pane_w, ROW_H, SELECTED);
+                fill_rect(buf, w, h, pane_x, yy, FOCUS_BAR_W, ROW_H, ACCENT);
+            } else if is_sel {
+                fill_rect(buf, w, h, pane_x, yy, pane_w, ROW_H, SELECTED_INACTIVE);
+            }
+            let bare = line
+                .strip_prefix("[D] ")
+                .or_else(|| line.strip_prefix("[F] "))
+                .unwrap_or(line);
+            let (name, size_str) = bare
+                .rsplit_once("  ")
+                .map(|(n, s)| (n.trim(), s.trim()))
+                .unwrap_or((bare.trim(), ""));
+
+            let baseline = text_baseline(yy, ROW_H, FONT_BODY);
+            let glyph = if is_dir { "▸" } else { "·" };
+            let glyph_color = if focused_sel {
+                ACCENT
+            } else if is_dir {
+                DIR_COLOR
+            } else {
+                TEXT_MUTED
             };
+            draw_text(buf, w, h, &self.font, FONT_BODY, pane_x + SPACE_MD, baseline, glyph, glyph_color, focused_sel);
+
+            let show_size = !size_str.is_empty() && pane_w > SIZE_COL_W + 96;
+            let size_reserve = if show_size { SIZE_COL_W + SPACE_SM } else { 0 };
+            let name_x = pane_x + SPACE_MD + SPACE_LG;
+            let name_max_w = pane_w.saturating_sub(SPACE_MD * 2 + SPACE_LG + size_reserve);
+            let name_color = if focused_sel {
+                TEXT
+            } else if is_dir {
+                DIR_COLOR
+            } else {
+                TEXT
+            };
+            draw_text_trunc(
+                buf,
+                w,
+                h,
+                &self.font,
+                FONT_BODY,
+                name_x,
+                baseline,
+                name,
+                name_color,
+                focused_sel,
+                name_max_w,
+            );
+
+            if show_size {
+                let sw = measure_text_w(&self.font, FONT_HINT, false, size_str);
+                let size_x = pane_x + pane_w.saturating_sub(SPACE_MD + sw);
+                let size_color = if size_str == "--" {
+                    TEXT_MUTED
+                } else {
+                    TEXT_DIM
+                };
+                draw_text(buf, w, h, &self.font, FONT_HINT, size_x, baseline, size_str, size_color, false);
+            }
+        };
+
+        if self.dual_enabled {
+            let left_w = ((content_w as f32 * self.split_ratio) as usize).max(DUAL_PANE_MIN_W);
+            let right_w = content_w.saturating_sub(left_w + DUAL_DIVIDER_W);
+            let left_x = content_x;
+            let right_x = content_x + left_w + DUAL_DIVIDER_W;
+
+            // Pane label bar + divider
+            fill_rect(&mut buf, w, h, content_x, HEADER_H, content_w, DUAL_LABEL_H, SURFACE_HEADER);
+            fill_rect(&mut buf, w, h, content_x, list_top.saturating_sub(BORDER_W), content_w, BORDER_W, BORDER);
+            fill_rect(&mut buf, w, h, left_x + left_w, HEADER_H, DUAL_DIVIDER_W, body_h.saturating_sub(HEADER_H), BORDER);
+
+            if self.active_is_right {
+                fill_rect(&mut buf, w, h, right_x, HEADER_H, right_w, DUAL_ACTIVE_BAR_H, ACCENT);
+            } else {
+                fill_rect(&mut buf, w, h, left_x, HEADER_H, left_w, DUAL_ACTIVE_BAR_H, ACCENT);
+            }
+            let lbl_baseline = text_baseline(HEADER_H, DUAL_LABEL_H, FONT_LABEL);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_LABEL,
+                left_x + SPACE_MD,
+                lbl_baseline,
+                if !self.active_is_right { "● IZQUIERDA" } else { "○ IZQUIERDA" },
+                if !self.active_is_right { ACCENT } else { TEXT_MUTED },
+                !self.active_is_right,
+            );
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_LABEL,
+                right_x + SPACE_MD,
+                lbl_baseline,
+                if self.active_is_right { "● DERECHA" } else { "○ DERECHA" },
+                if self.active_is_right { ACCENT } else { TEXT_MUTED },
+                self.active_is_right,
+            );
+
             // Update scroll for active pane
             if !self.active_is_right {
-                if self.selected_index < self.scroll_offset { self.scroll_offset = self.selected_index; }
-                if self.selected_index >= self.scroll_offset + visible_rows { self.scroll_offset = self.selected_index.saturating_sub(visible_rows - 1); }
+                if self.selected_index < self.scroll_offset {
+                    self.scroll_offset = self.selected_index;
+                }
+                if self.selected_index >= self.scroll_offset + visible_rows {
+                    self.scroll_offset = self.selected_index.saturating_sub(visible_rows.saturating_sub(1));
+                }
             } else {
-                if self.right_selected < self.right_scroll { self.right_scroll = self.right_selected; }
-                if self.right_selected >= self.right_scroll + visible_rows { self.right_scroll = self.right_selected.saturating_sub(visible_rows - 1); }
+                if self.right_selected < self.right_scroll {
+                    self.right_scroll = self.right_selected;
+                }
+                if self.right_selected >= self.right_scroll + visible_rows {
+                    self.right_scroll = self.right_selected.saturating_sub(visible_rows.saturating_sub(1));
+                }
             }
-            draw_pane(false, left_x, left_w, &self.items.clone(), self.selected_index, self.scroll_offset, !self.active_is_right);
-            draw_pane(true, right_x, right_w, &self.right_items.clone(), self.right_selected, self.right_scroll, self.active_is_right);
-            // Pane labels
-            draw_text(&mut buf, w, h, &self.font, 11.0, left_x + 8, list_top - 8, if !self.active_is_right { "● Izq" } else { "○ Izq" }, if !self.active_is_right { ACCENT } else { TEXT_DIM }, false);
-            draw_text(&mut buf, w, h, &self.font, 11.0, right_x + 8, list_top - 8, if self.active_is_right { "● Der" } else { "○ Der" }, if self.active_is_right { ACCENT } else { TEXT_DIM }, false);
+
+            let left_items = self.items.clone();
+            let right_items = self.right_items.clone();
+            for (pane_x, pane_w, items, sel, scroll, is_active) in [
+                (left_x, left_w, &left_items, self.selected_index, self.scroll_offset, !self.active_is_right),
+                (right_x, right_w, &right_items, self.right_selected, self.right_scroll, self.active_is_right),
+            ] {
+                if items.is_empty() {
+                    draw_text_trunc(
+                        &mut buf,
+                        w,
+                        h,
+                        &self.font,
+                        FONT_BODY,
+                        pane_x + SPACE_MD,
+                        text_baseline(list_top + SPACE_SM, ROW_H, FONT_BODY),
+                        "(carpeta vacía)",
+                        TEXT_MUTED,
+                        false,
+                        pane_w.saturating_sub(SPACE_MD * 2),
+                    );
+                } else {
+                    let mut yy = list_top;
+                    for i in scroll..items.len().min(scroll + visible_rows) {
+                        if let Some(line) = items.get(i) {
+                            draw_row(&mut buf, pane_x, pane_w, yy, line, line.starts_with("[D]"), i == sel, is_active);
+                        }
+                        yy += ROW_H;
+                    }
+                }
+            }
         } else {
             if self.selected_index < self.scroll_offset {
                 self.scroll_offset = self.selected_index;
             }
             if self.selected_index >= self.scroll_offset + visible_rows {
-                self.scroll_offset = self.selected_index.saturating_sub(visible_rows - 1);
+                self.scroll_offset = self.selected_index.saturating_sub(visible_rows.saturating_sub(1));
             }
-            let mut y = list_top;
-            for i in self.scroll_offset..self.items.len().min(self.scroll_offset + visible_rows) {
-                let is_sel = i == self.selected_index;
-                if is_sel {
-                    fill_rect(&mut buf, w, h, content_x, y - 2, content_w, row_h, SELECTED);
-                }
-                if let Some(line) = self.items.get(i) {
-                    let is_dir = self.is_dir_entry(i);
-                    let color = if is_sel {
-                        ACCENT
-                    } else if is_dir {
-                        DIR_COLOR
-                    } else {
-                        TEXT
-                    };
-                    let name_part = line.strip_prefix("[D] ").or_else(|| line.strip_prefix("[F] ")).unwrap_or(line);
-                    let icon = if is_dir { "📁 " } else {
-                        if name_part.ends_with(".rs") || name_part.ends_with(".toml") || name_part.ends_with(".nix") { "🦀 " }
-                        else if name_part.ends_with(".md") { "📝 " }
-                        else if name_part.ends_with(".json") { "📋 " }
-                        else { "📄 " }
-                    };
-                    let pretty = format!("{}{}", icon, name_part);
-                    draw_text_trunc(&mut buf, w, h, &self.font, 13.0, content_x + 16, y + 4, &pretty, color, is_sel, content_w - 32);
-                }
-                y += row_h;
-            }
-        }
-
-        // Preview panel — titulo + info archivo
-        fill_rect(&mut buf, w, h, content_x + content_w, 0, preview_w, h, ELEVATED);
-        // Borde izquierdo sutil
-        fill_rect(&mut buf, w, h, content_x + content_w, 0, 1, h, SELECTED);
-        draw_text(&mut buf, w, h, &self.font, 13.0, content_x + content_w + 12, 10, "Vista Previa", TEXT_DIM, false);
-        let active_sel = self.active_selected();
-        if let Some(name) = self.raw_name(active_sel) {
-            // Header preview: nombre + tipo (tipo e índice desde la caché
-            // llenada en refresh_preview_cache, sin stat/read por frame).
-            // Folder header shows the resolved total + item count from
-            // the size cache (same worker as the list rows); cache miss
-            // = job pending, shown as "calculando…" — lookup only, no I/O.
-            let preview_title = if self.preview_is_dir {
-                match self.preview_path.as_ref().and_then(|p| self.folder_sizes.get(p)) {
-                    Some(resolved) => preview_dir_title(&name, resolved),
-                    None => format!("📁 {}/  ·  calculando…", name),
-                }
+            if self.items.is_empty() {
+                draw_text_trunc(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_BODY,
+                    content_x + SPACE_LG,
+                    text_baseline(list_top + SPACE_SM, ROW_H, FONT_BODY),
+                    "(carpeta vacía)",
+                    TEXT_MUTED,
+                    false,
+                    content_w.saturating_sub(SPACE_LG * 2),
+                );
             } else {
-                format!("📄 {}", name)
-            };
-            draw_text_trunc(&mut buf, w, h, &self.font, 12.0, content_x + content_w + 12, 28, &preview_title, TEXT, true, preview_w - 24);
-            let mut py = 48;
-            for (i, line) in self.preview_lines.iter().enumerate() {
-                if py + 15 > h || i > 55 {
-                    break;
+                let mut yy = list_top;
+                for i in self.scroll_offset..self.items.len().min(self.scroll_offset + visible_rows) {
+                    if let Some(line) = self.items.get(i) {
+                        let is_dir = self.is_dir_entry(i);
+                        draw_row(&mut buf, content_x, content_w, yy, line, is_dir, i == self.selected_index, true);
+                    }
+                    yy += ROW_H;
                 }
-                // Solo numerar si es preview de texto (no dir)
-                let display = if self.preview_is_dir { line.clone() } else { format!("{:>3} │ {}", i + 1, line) };
-                draw_text_trunc(&mut buf, w, h, &self.font, 11.0, content_x + content_w + 12, py, &display, TEXT_DIM, false, preview_w - 24);
-                py += 15;
             }
-        } else {
-            draw_text(&mut buf, w, h, &self.font, 12.0, content_x + content_w + 12, 48, "(sin selección)", TEXT_DIM, false);
         }
 
-        // Footer
-        let footer = if self.dual_enabled {
-            format!("{} | {} items · TAB switch · d dual · s sync · q salir", if self.active_is_right { "DER activo" } else { "IZQ activo" }, self.active_items().len())
+        // ── Preview panel (header con nombre + tipo + metadato en caché) ─
+        fill_rect(&mut buf, w, h, preview_x, 0, preview_w, body_h, ELEVATED);
+        fill_rect(&mut buf, w, h, preview_x, 0, preview_w, HEADER_H, SURFACE_HEADER);
+        fill_rect(&mut buf, w, h, preview_x, HEADER_H.saturating_sub(BORDER_W), preview_w, BORDER_W, BORDER);
+        fill_rect(&mut buf, w, h, preview_x, 0, BORDER_W, body_h, BORDER);
+
+        let active_sel = self.active_selected();
+        let preview_inner_w = preview_w.saturating_sub(SPACE_MD * 2);
+        let preview_text_x = preview_x + SPACE_MD;
+
+        if let Some(name) = self.raw_name(active_sel) {
+            // Header: nombre (primario) + tipo/metadato desde caché (secundario)
+            let kind_tag = if self.preview_is_dir { "CARPETA" } else { "ARCHIVO" };
+            let tag_w = measure_text_w(&self.font, FONT_LABEL, true, kind_tag);
+            let title_text = if self.preview_is_dir {
+                format!("{}/", name)
+            } else {
+                name
+            };
+            let title_baseline = text_baseline(SPACE_SM, 22, FONT_BODY);
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_BODY,
+                preview_text_x,
+                title_baseline,
+                &title_text,
+                if self.preview_is_dir { DIR_COLOR } else { TEXT },
+                true,
+                preview_inner_w.saturating_sub(tag_w + SPACE_SM),
+            );
+            if preview_inner_w > tag_w + SPACE_MD {
+                draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_LABEL,
+                    preview_x + preview_w.saturating_sub(SPACE_MD + tag_w),
+                    title_baseline,
+                    kind_tag,
+                    if self.preview_is_dir { ACCENT } else { TEXT_MUTED },
+                    true,
+                );
+            }
+
+            // Metadato desde la caché existente (Wave 1 añadirá tamaño real aquí).
+            let is_placeholder_msg = self.preview_lines.len() == 1
+                && self.preview_lines.first().map(|l| l.starts_with('(')).unwrap_or(false);
+            let meta_line = if self.preview_is_dir {
+                if self.preview_lines.is_empty() {
+                    "Sin acceso de lectura".to_string()
+                } else if let Some(resolved) = self.preview_path.as_ref().and_then(|p| self.folder_sizes.get(p)) {
+                    preview_dir_meta(resolved)
+                } else if is_placeholder_msg {
+                    "Carpeta vacía".to_string()
+                } else {
+                    "calculando tamaño…".to_string()
+                }
+            } else if self.preview_lines.is_empty() {
+                "Sin vista previa disponible".to_string()
+            } else if is_placeholder_msg {
+                "Vista previa no disponible".to_string()
+            } else {
+                format!("{} líneas", self.preview_lines.len())
+            };
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_HINT,
+                preview_text_x,
+                text_baseline(HEADER_H.saturating_sub(24), 18, FONT_HINT),
+                &meta_line,
+                TEXT_MUTED,
+                false,
+                preview_inner_w,
+            );
+
+            let mut py = HEADER_H + SPACE_MD;
+            if self.preview_lines.is_empty() {
+                draw_text_trunc(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_STATUS,
+                    preview_text_x,
+                    text_baseline(py, PREVIEW_LINE_H, FONT_STATUS),
+                    "(sin contenido disponible)",
+                    TEXT_MUTED,
+                    false,
+                    preview_inner_w,
+                );
+            } else if is_placeholder_msg {
+                draw_text_trunc(
+                    &mut buf,
+                    w,
+                    h,
+                    &self.font,
+                    FONT_STATUS,
+                    preview_text_x,
+                    text_baseline(py, PREVIEW_LINE_H, FONT_STATUS),
+                    &self.preview_lines[0],
+                    TEXT_DIM,
+                    false,
+                    preview_inner_w,
+                );
+            } else {
+                for (i, line) in self.preview_lines.iter().enumerate() {
+                    if py + PREVIEW_LINE_H > body_h || i > 55 {
+                        break;
+                    }
+                    let baseline = text_baseline(py, PREVIEW_LINE_H, FONT_HINT);
+                    if self.preview_is_dir {
+                        let is_sub_dir = line.starts_with("📁");
+                        let clean = strip_leading_icon(line);
+                        let glyph = if is_sub_dir { "▸" } else { "·" };
+                        draw_text(
+                            &mut buf,
+                            w,
+                            h,
+                            &self.font,
+                            FONT_HINT,
+                            preview_text_x,
+                            baseline,
+                            glyph,
+                            if is_sub_dir { DIR_COLOR } else { TEXT_MUTED },
+                            false,
+                        );
+                        draw_text_trunc(
+                            &mut buf,
+                            w,
+                            h,
+                            &self.font,
+                            FONT_HINT,
+                            preview_text_x + SPACE_MD,
+                            baseline,
+                            clean,
+                            if is_sub_dir { DIR_COLOR } else { TEXT_DIM },
+                            false,
+                            preview_inner_w.saturating_sub(SPACE_MD),
+                        );
+                    } else {
+                        let display = format!("{:>3} │ {}", i + 1, line);
+                        draw_text_trunc(
+                            &mut buf,
+                            w,
+                            h,
+                            &self.font,
+                            FONT_HINT,
+                            preview_text_x,
+                            baseline,
+                            &display,
+                            TEXT_DIM,
+                            false,
+                            preview_inner_w,
+                        );
+                    }
+                    py += PREVIEW_LINE_H;
+                }
+            }
         } else {
-            format!("{} items · j/k navegar · enter abrir · h arriba · r reload · d dual · q salir", self.items.len())
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_LABEL,
+                preview_text_x,
+                text_baseline(SPACE_SM, 22, FONT_LABEL),
+                "VISTA PREVIA",
+                TEXT_MUTED,
+                true,
+                preview_inner_w,
+            );
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_STATUS,
+                preview_text_x,
+                text_baseline(HEADER_H + SPACE_MD, PREVIEW_LINE_H, FONT_STATUS),
+                "(sin selección)",
+                TEXT_MUTED,
+                false,
+                preview_inner_w,
+            );
+        }
+
+        // ── Bottom status bar (estado actual separado de hints reales) ───
+        let status_y = body_h;
+        fill_rect(&mut buf, w, h, 0, status_y, w, STATUS_BAR_H, ELEVATED);
+        fill_rect(&mut buf, w, h, 0, status_y, w, BORDER_W, BORDER);
+
+        let status_baseline = text_baseline(status_y, STATUS_BAR_H, FONT_STATUS);
+        let pos_info = if active_count == 0 {
+            "0 items".to_string()
+        } else {
+            format!("{}/{}", active_sel + 1, active_count)
         };
-        draw_text(
-            &mut buf, w, h, &self.font, 11.0, 12, h - 20,
-            &footer,
-            TEXT_DIM, false,
+        let state_text = if self.dual_enabled {
+            let pane_tag = if self.active_is_right { "DER" } else { "IZQ" };
+            format!("{}  ·  {}  ·  {}", pane_tag, display_path, pos_info)
+        } else {
+            format!("{}  ·  {}", display_path, pos_info)
+        };
+        let hints_text = if self.dual_enabled {
+            "j/k mover · h subir · l/Enter abrir · Tab panel · s sync · r recargar · d simple · q salir"
+        } else {
+            "j/k mover · h subir · l/Enter abrir · r recargar · d dual · q salir"
+        };
+        let hints_w = measure_text_w(&self.font, FONT_STATUS, false, hints_text);
+        let hints_reserve = hints_w.min(w / 2);
+        let state_max_w = w.saturating_sub(SPACE_MD * 3 + hints_reserve);
+
+        draw_text_trunc(
+            &mut buf,
+            w,
+            h,
+            &self.font,
+            FONT_STATUS,
+            SPACE_MD,
+            status_baseline,
+            &state_text,
+            TEXT,
+            false,
+            state_max_w,
         );
+        if w > hints_w + SPACE_MD * 3 {
+            let hints_x = w.saturating_sub(SPACE_MD + hints_w);
+            fill_rect(
+                &mut buf,
+                w,
+                h,
+                hints_x.saturating_sub(SPACE_MD),
+                status_y + SPACE_SM,
+                BORDER_W,
+                STATUS_BAR_H.saturating_sub(SPACE_LG),
+                BORDER,
+            );
+            draw_text_trunc(
+                &mut buf,
+                w,
+                h,
+                &self.font,
+                FONT_STATUS,
+                hints_x,
+                status_baseline,
+                hints_text,
+                TEXT_DIM,
+                false,
+                hints_w,
+            );
+        }
 
         // Present via wl_shm. The Buffer is retained in `self.buffer` until
         // the server releases it (sctk BufferData clears the slot's active
@@ -1008,6 +1533,63 @@ impl SwalFilesApp {
 }
 
 // ── drawing helpers ──────────────────────────────────────────────────────
+
+fn layout_metrics(w: usize) -> (usize, usize, usize, usize) {
+    let sidebar_w = ((w as f32) * SIDEBAR_RATIO).max(SIDEBAR_MIN_W) as usize;
+    let preview_w = ((w as f32) * PREVIEW_RATIO) as usize;
+    let content_x = sidebar_w;
+    let content_w = w.saturating_sub(sidebar_w + preview_w);
+    (sidebar_w, preview_w, content_x, content_w)
+}
+
+fn text_baseline(top: usize, height: usize, px: f32) -> usize {
+    let cap_h = (px * 0.72) as usize;
+    top + (height.saturating_add(cap_h)) / 2
+}
+
+fn strip_leading_icon(label: &str) -> &str {
+    let trimmed = label.trim_start();
+    if let Some((first, rest)) = trimmed.split_once(' ') {
+        let is_icon = !first.is_empty()
+            && !first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if is_icon {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn format_display_path(path: &std::path::Path, home: &std::path::Path) -> String {
+    let path_str = path.to_string_lossy().to_string();
+    let home_str = home.to_string_lossy().to_string();
+    let compact = if !home_str.is_empty() && path_str.starts_with(&home_str) {
+        path_str.replacen(&home_str, "~", 1)
+    } else {
+        path_str
+    };
+    if compact == "~" || compact == "/" {
+        compact
+    } else {
+        compact.replace('/', " / ")
+    }
+}
+
+fn measure_text_w(font: &FontArc, px: f32, bold: bool, text: &str) -> usize {
+    let scale = PxScale::from(px * if bold { 1.05 } else { 1.0 });
+    let scaled = font.as_scaled(scale);
+    let mut cx = 0usize;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if gid.0 == 0 {
+            cx += (px * 0.55) as usize;
+        } else {
+            cx += scaled.h_advance(gid) as usize;
+        }
+    }
+    cx
+}
 
 // Pixel-blit helpers take explicit framebuffer geometry per call; a params struct would hurt readability at ~30 call sites.
 #[allow(clippy::too_many_arguments)]
@@ -1295,18 +1877,20 @@ impl ProvidesRegistryState for SwalFilesApp {
 
 impl SwalFilesApp {
     fn hit_test(&mut self, sx: usize, sy: usize) {
-        let sidebar_w = ((self.width as f32) * 0.18).max(140.0) as usize;
-        let preview_w = ((self.width as f32) * 0.28) as usize;
-        let content_x = sidebar_w;
-        let content_w = (self.width as usize).saturating_sub(sidebar_w + preview_w);
-        if sx < sidebar_w || sy < 42 {
+        let (sidebar_w, _preview_w, content_x, content_w) = layout_metrics(self.width as usize);
+        let list_top = if self.dual_enabled {
+            HEADER_H + DUAL_LABEL_H
+        } else {
+            HEADER_H + SPACE_XS
+        };
+        let body_h = (self.height as usize).saturating_sub(STATUS_BAR_H);
+        if sx < sidebar_w || sx >= content_x + content_w || sy < list_top || sy >= body_h {
             return;
         }
-        let row_h = 24usize;
-        let row = (sy - 42) / row_h;
+        let row = (sy - list_top) / ROW_H;
         if self.dual_enabled {
-            let left_w = ((content_w as f32 * self.split_ratio) as usize).max(100);
-            let right_x = content_x + left_w + 2;
+            let left_w = ((content_w as f32 * self.split_ratio) as usize).max(DUAL_PANE_MIN_W);
+            let right_x = content_x + left_w + DUAL_DIVIDER_W;
             if sx < content_x + left_w {
                 // Left pane
                 self.active_is_right = false;
@@ -1497,6 +2081,6 @@ mod tests {
         assert_eq!(lines[2], "[D] Videos  110.0 GB");
 
         let size = FolderSize { bytes: 130, count: 6, mtime: None };
-        assert_eq!(preview_dir_title("Fotos", &size), "📁 Fotos/  ·  130 B  ·  6 ítems");
+        assert_eq!(preview_dir_meta(&size), "130 B · 6 ítems");
     }
 }
