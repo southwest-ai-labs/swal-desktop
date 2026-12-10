@@ -1,0 +1,16 @@
+# keymap.toml — PROPUESTA (no aplicada a ~/.config/yazi/)
+# Fecha: 2026-12-10. Ver docs/yazi-superfile-extraction.md §3.
+# Para aplicar (manual): cp docs/yazi-config/keymap.toml ~/.config/yazi/keymap.toml
+#
+# Defaults intactos: solo se ANTEPONEN bindings (prepend_keymap); ningún
+# default del preset se reescribe ni se elimina. Las teclas g p / g v / g s
+# están libres en el preset por defecto (ocupadas: g h, g c, g d, g t,
+# g <Space>, g f).
+# Navegación: `l`/→ entra a subdirectorio (comando `enter`); h/← vuelve.
+
+[manager]
+prepend_keymap = [
+	{ on = [ "g", "p" ], run = "cd ~/Pictures/DJI Pocket 3", desc = "Go to ~/Pictures/DJI Pocket 3" },
+	{ on = [ "g", "v" ], run = "cd ~/Videos/DJI", desc = "Go to ~/Videos/DJI" },
+	{ on = [ "g", "s" ], run = "cd ~/proyectosSWAL", desc = "Go to ~/proyectosSWAL" },
+]
