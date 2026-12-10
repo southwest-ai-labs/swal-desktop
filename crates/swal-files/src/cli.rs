@@ -791,6 +791,23 @@ pub fn handle_command(session: &mut SessionState, args: &[String]) -> Result<Opt
     Ok(None)
 }
 
+/// `--chooser-file <path>` (Superfile pattern, Wave 1): parse the flag
+/// from a full argv (`swal-files --gui-force --chooser-file <path>`).
+/// Returns the following argument as the chooser target, if present.
+pub fn chooser_file_from_args(args: &[String]) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|w| w[0] == "--chooser-file")
+        .map(|w| PathBuf::from(&w[1]))
+}
+
+/// Write the chooser selection: the selected path plus a trailing
+/// newline, replacing any previous content. Errors (missing parent,
+/// permissions) propagate so the native window can report them instead
+/// of exiting with a silently unwritten selection.
+pub fn write_chooser_selection(chooser_file: &Path, selected: &Path) -> std::io::Result<()> {
+    fs::write(chooser_file, format!("{}\n", selected.display()))
+}
+
 pub fn run_cli(args: &[String]) {
     let mut session = load_session();
     match handle_command(&mut session, args) {
@@ -804,5 +821,38 @@ pub fn run_cli(args: &[String]) {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use super::*;
+
+    fn tmp_chooser_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("swal-files-chooser-test-{}-{}.txt", std::process::id(), tag))
+    }
+
+    #[test]
+    fn chooser_file_from_args_parses_flag_and_ignores_absence() {
+        let args: Vec<String> = ["swal-files", "--gui-force", "--chooser-file", "/tmp/sel.txt"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(chooser_file_from_args(&args), Some(PathBuf::from("/tmp/sel.txt")));
+
+        let bare: Vec<String> = ["swal-files", "--gui-force"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(chooser_file_from_args(&bare), None);
+
+        // Flag without a following value does not invent a path.
+        let dangling: Vec<String> = ["swal-files", "--chooser-file"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(chooser_file_from_args(&dangling), None);
+    }
+
+    #[test]
+    fn write_chooser_selection_writes_path_with_newline() {
+        let chooser = tmp_chooser_path("write");
+        let _ = fs::remove_file(&chooser);
+        write_chooser_selection(&chooser, Path::new("/home/user/foto DJI.jpg")).unwrap();
+        let content = fs::read_to_string(&chooser).unwrap();
+        let _ = fs::remove_file(&chooser);
+        assert_eq!(content, "/home/user/foto DJI.jpg\n");
     }
 }
