@@ -9,7 +9,9 @@
 //! r reloads, p cycles preview, q/esc quits.
 //! Pointer: hover selects row, click opens.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -38,6 +40,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 
 use crate::config::FileManagerConfig;
+use crate::entry::format_size;
 use crate::scanner::{scan_directory, ScanOptions};
 use crate::session::{load_session, save_session, TabState};
 use crate::storage::DiskUsageScanner;
@@ -52,7 +55,218 @@ const TEXT_DIM: u32 = 0xFF64748B;
 const SELECTED: u32 = 0xFF1E293B;
 const DIR_COLOR: u32 = 0xFF60CDFF;
 
+/// Folder-size budget per main-loop slice (entries visited between
+/// dispatches). At vsync pace (~60 slices/s) that is ~12k entries/s of
+/// background work without ever blocking `draw_frame` (Wave 1, Superfile
+/// folder-size-on-focus + Yazi linemode `size` patterns).
+const SIZE_STEP_BUDGET: usize = 200;
+
+/// Resolved recursive size of one directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderSize {
+    pub bytes: u64,
+    /// Recursive entries seen under the root (files + subdirectories).
+    pub count: u64,
+    /// Root directory mtime at enqueue time; cache entries are dropped
+    /// when the root mtime changes.
+    pub mtime: Option<SystemTime>,
+}
+
+struct DirSizeJob {
+    root: PathBuf,
+    mtime: Option<SystemTime>,
+    bytes: u64,
+    count: u64,
+    /// Open `read_dir` iterators, innermost last. Keeping the iterators
+    /// (instead of whole-directory scans) is what makes the walk truly
+    /// resumable inside a large flat directory.
+    stack: Vec<std::fs::ReadDir>,
+}
+
+/// Incremental, budgeted folder-size calculator with a path cache.
+///
+/// Jobs advance only when `step` is called from the main loop *between*
+/// Wayland dispatches — never from `draw_frame` — so a large folder
+/// (e.g. 110 GB spread over a few hundred files) resolves in seconds
+/// across frames instead of freezing the UI in one recursive scan.
+#[derive(Default)]
+pub(crate) struct FolderSizeWorker {
+    cache: HashMap<PathBuf, FolderSize>,
+    pending: HashSet<PathBuf>,
+    queue: VecDeque<DirSizeJob>,
+}
+
+impl FolderSizeWorker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cache lookup only (no I/O) — safe to call from draw paths.
+    pub(crate) fn get(&self, path: &Path) -> Option<&FolderSize> {
+        self.cache.get(path)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Queue `root` at the back. Returns the cached size when a fresh
+    /// entry exists (root mtime unchanged), else `None` (row shows `--`
+    /// until the job completes).
+    pub(crate) fn enqueue(&mut self, root: &Path) -> Option<FolderSize> {
+        self.enqueue_inner(root, false)
+    }
+
+    /// Like `enqueue`, but the job jumps the queue (Superfile
+    /// folder-size-on-focus: the focused folder's preview header should
+    /// not wait behind every other row's size job).
+    pub(crate) fn enqueue_priority(&mut self, root: &Path) -> Option<FolderSize> {
+        self.enqueue_inner(root, true)
+    }
+
+    fn enqueue_inner(&mut self, root: &Path, front: bool) -> Option<FolderSize> {
+        // One stat at enqueue time (reload/selection path, never per
+        // frame beyond the focus-change edge in `pump_folder_sizes`).
+        let md = std::fs::symlink_metadata(root).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        let mtime = md.modified().ok();
+        if let Some(cached) = self.cache.get(root) {
+            if cached.mtime == mtime {
+                return Some(cached.clone());
+            }
+            self.cache.remove(root);
+        }
+        if self.pending.contains(root) {
+            if front {
+                if let Some(pos) = self.queue.iter().position(|j| j.root == root) {
+                    if let Some(job) = self.queue.remove(pos) {
+                        self.queue.push_front(job);
+                    }
+                }
+            }
+            return None;
+        }
+        self.pending.insert(root.to_path_buf());
+        match std::fs::read_dir(root) {
+            Ok(rd) => {
+                let job = DirSizeJob {
+                    root: root.to_path_buf(),
+                    mtime,
+                    bytes: 0,
+                    count: 0,
+                    stack: vec![rd],
+                };
+                if front {
+                    self.queue.push_front(job);
+                } else {
+                    self.queue.push_back(job);
+                }
+                None
+            }
+            Err(_) => {
+                // Unreadable root: cache as empty instead of re-queueing
+                // it on every focus edge.
+                let size = FolderSize { bytes: 0, count: 0, mtime };
+                self.pending.remove(root);
+                self.cache.insert(root.to_path_buf(), size.clone());
+                Some(size)
+            }
+        }
+    }
+
+    /// Advance the queue by at most `budget` entries. Returns the roots
+    /// completed during this slice, in completion order.
+    pub(crate) fn step(&mut self, budget: usize) -> Vec<PathBuf> {
+        let mut completed: Vec<PathBuf> = Vec::new();
+        let mut remaining = budget;
+        while remaining > 0 {
+            enum Act {
+                Advance,
+                Complete(PathBuf, FolderSize),
+                Idle,
+            }
+            let act = {
+                let Some(job) = self.queue.front_mut() else {
+                    break;
+                };
+                match job.stack.last_mut().map(|it| it.next()) {
+                    None => Act::Idle,
+                    Some(None) => {
+                        job.stack.pop();
+                        if job.stack.is_empty() {
+                            Act::Complete(
+                                job.root.clone(),
+                                FolderSize { bytes: job.bytes, count: job.count, mtime: job.mtime },
+                            )
+                        } else {
+                            Act::Advance
+                        }
+                    }
+                    Some(Some(Err(_))) => {
+                        remaining -= 1;
+                        Act::Advance
+                    }
+                    Some(Some(Ok(entry))) => {
+                        remaining -= 1;
+                        job.count += 1;
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_dir() {
+                                if let Ok(rd) = std::fs::read_dir(entry.path()) {
+                                    job.stack.push(rd);
+                                }
+                            } else if let Ok(md) = entry.metadata() {
+                                job.bytes += md.len();
+                            }
+                        }
+                        Act::Advance
+                    }
+                }
+            };
+            match act {
+                Act::Advance => {}
+                Act::Idle => break,
+                Act::Complete(root, size) => {
+                    self.queue.pop_front();
+                    self.pending.remove(&root);
+                    self.cache.insert(root.clone(), size);
+                    completed.push(root);
+                }
+            }
+        }
+        completed
+    }
+}
+
+/// Pure helper: rewrite the size suffix of one `[D] name  size` line.
+/// Falls out of `apply_folder_size` so it is unit-testable without a window.
+fn replace_line_dir_size(lines: &mut [String], base: &Path, root: &Path, formatted: &str) {
+    for line in lines.iter_mut() {
+        let Some(bare) = line.strip_prefix("[D] ") else {
+            continue;
+        };
+        let name = bare.rsplit_once("  ").map(|(n, _)| n).unwrap_or(bare).trim();
+        if base.join(name) == root {
+            *line = format!("[D] {}  {}", name, formatted);
+        }
+    }
+}
+
+/// Preview header for a focused folder once its size resolved (Superfile
+/// folder-size-on-focus pattern): total + recursive item count.
+fn preview_dir_title(name: &str, size: &FolderSize) -> String {
+    format!("📁 {}/  ·  {}  ·  {} ítems", name, format_size(size.bytes, false), size.count)
+}
+
 pub fn run_native_window() {
+    // `--chooser-file <path>` (Superfile pattern, Wave 1): when the user
+    // confirms opening a file (Enter/l/click), the selected path is
+    // written there and the process exits 0. Quitting without confirming
+    // writes nothing. Parsed here (not in main.rs, outside this wave's
+    // island) from the process argv: `swal-files --gui-force --chooser-file <path>`.
+    let argv: Vec<String> = std::env::args().collect();
+    let chooser_file = crate::cli::chooser_file_from_args(&argv);
     let conn = Connection::connect_to_env().expect("WAYLAND_DISPLAY o XDG_RUNTIME_DIR requeridos");
     let (globals, mut event_queue) = registry_queue_init(&conn).unwrap();
     let qh = event_queue.handle();
@@ -114,6 +328,9 @@ pub fn run_native_window() {
         preview_path: None,
         preview_is_dir: false,
         preview_lines: Vec::new(),
+        folder_sizes: FolderSizeWorker::new(),
+        preview_size_path: None,
+        chooser_file,
         _dummy: (),
     };
     // Populates items, plus the sidebar/preview caches used by draw_frame
@@ -130,6 +347,15 @@ pub fn run_native_window() {
     // so redraws are paced by the compositor vsync instead of spinning.
     event_queue.blocking_dispatch(&mut app).unwrap();
     while !app.exit {
+        // Folder sizes live here — between dispatches, paced by the
+        // frame callback: one budgeted slice per loop turn, then either
+        // a draw (which requests the next frame callback) or a blocking
+        // dispatch that returns on that callback. While jobs remain we
+        // keep `redraw` set so the callback chain never stalls; draw
+        // itself stays I/O-free (cache lookups only).
+        if app.pump_folder_sizes() {
+            app.redraw = true;
+        }
         if app.redraw && !app.frame_pending {
             app.draw_frame(&qh);
         }
@@ -238,30 +464,76 @@ struct SwalFilesApp {
     preview_path: Option<PathBuf>,
     preview_is_dir: bool,
     preview_lines: Vec<String>,
+    /// Budgeted folder-size jobs + resolved cache (Wave 1). Advanced
+    /// only by `pump_folder_sizes` between dispatches.
+    folder_sizes: FolderSizeWorker,
+    /// Last focused path handed to the size worker (focus edge detector
+    /// for the on-focus job; avoids a stat per frame).
+    preview_size_path: Option<PathBuf>,
+    /// `--chooser-file` target (Superfile pattern); `None` = plain mode.
+    chooser_file: Option<PathBuf>,
     _dummy: (),
 }
 
 impl SwalFilesApp {
-    fn reload_dir(&mut self) {
-        self.items = scan_directory(&self.current_path, &ScanOptions::default())
+    /// Scan one directory into `[D]/[F] name  size` lines. Folder rows
+    /// seed a size job (or reuse a fresh cached size) at scan time; the
+    /// row shows `--` until `pump_folder_sizes` completes the job.
+    fn scan_items(&mut self, dir: &Path) -> Vec<String> {
+        scan_directory(dir, &ScanOptions::default())
             .unwrap_or_default()
             .into_iter()
             .map(|e| {
                 let icon = if e.is_dir { "[D]" } else { "[F]" };
-                format!("{} {}  {}", icon, e.name, e.formatted_size)
+                let size = if e.is_dir {
+                    match self.folder_sizes.enqueue(&e.path) {
+                        Some(resolved) => format_size(resolved.bytes, false),
+                        None => "--".to_string(),
+                    }
+                } else {
+                    e.formatted_size
+                };
+                format!("{} {}  {}", icon, e.name, size)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Between-dispatches folder-size work (Wave 1): enqueue the focused
+    /// folder on selection change (Superfile on-focus), then advance the
+    /// queue by one budgeted slice and stamp any completed sizes into the
+    /// visible lines. Returns true while work remains or just finished,
+    /// so the caller keeps the frame-callback chain pacing the slices.
+    fn pump_folder_sizes(&mut self) -> bool {
+        let focus = self.desired_preview_path();
+        if self.preview_size_path != focus {
+            self.preview_size_path = focus.clone();
+            if let Some(f) = &focus {
+                self.folder_sizes.enqueue_priority(f);
+            }
+        }
+        let completed = self.folder_sizes.step(SIZE_STEP_BUDGET);
+        for root in &completed {
+            if let Some(size) = self.folder_sizes.get(root).cloned() {
+                let formatted = format_size(size.bytes, false);
+                let left_base = self.current_path.clone();
+                replace_line_dir_size(&mut self.items, &left_base, root, &formatted);
+                if self.dual_enabled {
+                    let right_base = self.right_path.clone();
+                    replace_line_dir_size(&mut self.right_items, &right_base, root, &formatted);
+                }
+            }
+        }
+        !completed.is_empty() || self.folder_sizes.has_pending()
+    }
+
+    fn reload_dir(&mut self) {
+        let left = self.current_path.clone();
+        self.items = self.scan_items(&left);
         self.selected_index = 0;
         self.scroll_offset = 0;
         if self.dual_enabled {
-            self.right_items = scan_directory(&self.right_path, &ScanOptions::default())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|e| {
-                    let icon = if e.is_dir { "[D]" } else { "[F]" };
-                    format!("{} {}  {}", icon, e.name, e.formatted_size)
-                })
-                .collect();
+            let right = self.right_path.clone();
+            self.right_items = self.scan_items(&right);
             self.right_selected = 0;
             self.right_scroll = 0;
         }
@@ -406,6 +678,23 @@ impl SwalFilesApp {
                     self.current_path = target;
                 }
                 self.reload_dir();
+            } else if let Some(chooser) = self.chooser_file.clone() {
+                // Chooser mode (Superfile `--chooser-file`): confirming a
+                // file writes its path and exits 0 (main simply returns).
+                // Folders navigate above; q/esc/close exit without writing.
+                if target.exists() {
+                    match crate::cli::write_chooser_selection(&chooser, &target) {
+                        Ok(()) => {
+                            self.save_current_path();
+                            self.exit = true;
+                        }
+                        Err(e) => eprintln!(
+                            "swal-files: no se pudo escribir --chooser-file {}: {}",
+                            chooser.display(),
+                            e
+                        ),
+                    }
+                }
             } else {
                 let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
             }
@@ -604,7 +893,17 @@ impl SwalFilesApp {
         if let Some(name) = self.raw_name(active_sel) {
             // Header preview: nombre + tipo (tipo e índice desde la caché
             // llenada en refresh_preview_cache, sin stat/read por frame).
-            let preview_title = if self.preview_is_dir { format!("📁 {}/", name) } else { format!("📄 {}", name) };
+            // Folder header shows the resolved total + item count from
+            // the size cache (same worker as the list rows); cache miss
+            // = job pending, shown as "calculando…" — lookup only, no I/O.
+            let preview_title = if self.preview_is_dir {
+                match self.preview_path.as_ref().and_then(|p| self.folder_sizes.get(p)) {
+                    Some(resolved) => preview_dir_title(&name, resolved),
+                    None => format!("📁 {}/  ·  calculando…", name),
+                }
+            } else {
+                format!("📄 {}", name)
+            };
             draw_text_trunc(&mut buf, w, h, &self.font, 12.0, content_x + content_w + 12, 28, &preview_title, TEXT, true, preview_w - 24);
             let mut py = 48;
             for (i, line) in self.preview_lines.iter().enumerate() {
@@ -1065,5 +1364,139 @@ mod tests {
         // cell. Later glyphs must paint well past x + first-cell width.
         let painted_beyond_first_cell = (30..80).any(|x| (0..h).any(|y| buf[y * w + x] != BG));
         assert!(painted_beyond_first_cell, "glyphs collapsed into the first cell");
+    }
+
+    // ── Wave 1: budgeted folder sizes + chooser helpers ──────────────────
+
+    fn tmp_tree(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir()
+            .join(format!("swal-files-sizes-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.txt"), vec![b'a'; 100]).unwrap();
+        std::fs::write(root.join("sub/b.txt"), vec![b'b'; 23]).unwrap();
+        std::fs::write(root.join("sub/deep/c.txt"), vec![b'c'; 7]).unwrap();
+        root
+    }
+
+    #[test]
+    fn folder_size_walk_is_chunked_and_caches_result() {
+        let root = tmp_tree("chunked");
+        let mut worker = FolderSizeWorker::new();
+
+        // First enqueue: job queued, no cached value yet (row shows `--`).
+        assert_eq!(worker.enqueue(&root), None);
+        assert!(worker.has_pending());
+        assert!(worker.get(&root).is_none());
+
+        // One tiny slice must not complete the walk, but must progress it.
+        let done = worker.step(1);
+        assert!(done.is_empty(), "1-entry slice completed a multi-entry tree");
+        assert!(worker.get(&root).is_none());
+        assert!(worker.has_pending());
+
+        // Drain in small slices (the pump does this between dispatches).
+        let mut completed: Vec<PathBuf> = Vec::new();
+        while worker.has_pending() {
+            completed.extend(worker.step(2));
+        }
+        assert_eq!(completed, vec![root.clone()]);
+
+        // a.txt(100) + b.txt(23) + c.txt(7) = 130 bytes;
+        // entries: a.txt, sub, b.txt, deep, c.txt, empty = 6.
+        let size = worker.get(&root).expect("resolved size cached").clone();
+        assert_eq!(size.bytes, 130);
+        assert_eq!(size.count, 6);
+        assert!(size.mtime.is_some());
+
+        // Fresh cache: re-enqueue returns the value without re-queueing.
+        assert_eq!(worker.enqueue(&root), Some(size));
+        assert!(!worker.has_pending());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_size_step_respects_budget_on_flat_directory() {
+        let root = std::env::temp_dir()
+            .join(format!("swal-files-sizes-test-{}-flat", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..250 {
+            std::fs::write(root.join(format!("f{:03}.txt", i)), b"x").unwrap();
+        }
+
+        let mut worker = FolderSizeWorker::new();
+        assert_eq!(worker.enqueue(&root), None);
+        // 200-entry slice over 250 files: progress, no completion.
+        assert!(worker.step(200).is_empty());
+        assert!(worker.get(&root).is_none());
+        assert!(worker.has_pending());
+        // Remainder completes it.
+        assert_eq!(worker.step(SIZE_STEP_BUDGET), vec![root.clone()]);
+        let size = worker.get(&root).unwrap();
+        assert_eq!(size.bytes, 250);
+        assert_eq!(size.count, 250);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_size_enqueue_ignores_files_and_handles_empty_dir() {
+        let root = tmp_tree("edge");
+        let mut worker = FolderSizeWorker::new();
+
+        // A file is never queued as a folder-size job.
+        assert_eq!(worker.enqueue(&root.join("a.txt")), None);
+        assert!(!worker.has_pending());
+
+        // Empty dir resolves immediately-ish (one drain loop) to 0/0.
+        let empty = root.join("empty");
+        assert_eq!(worker.enqueue(&empty), None);
+        while worker.has_pending() {
+            worker.step(10);
+        }
+        let size = worker.get(&empty).expect("empty dir resolved");
+        assert_eq!((size.bytes, size.count), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_size_priority_moves_pending_job_to_front() {
+        let root = tmp_tree("priority");
+        let other = tmp_tree("priority-other");
+        let mut worker = FolderSizeWorker::new();
+        assert_eq!(worker.enqueue(&root), None);
+        assert_eq!(worker.enqueue(&other), None);
+        assert_eq!(worker.enqueue_priority(&other), None);
+        // Draining one-entry slices must finish `other` (now front) first.
+        let mut completed: Vec<PathBuf> = Vec::new();
+        while worker.has_pending() {
+            completed.extend(worker.step(1));
+        }
+        assert_eq!(completed.first(), Some(&other), "prioritized job finishes first: {:?}", completed);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn replace_line_dir_size_and_preview_title_format() {
+        let base = PathBuf::from("/home/test");
+        let mut lines = vec![
+            "[D] Fotos  --".to_string(),
+            "[F] notas.txt  12 B".to_string(),
+            "[D] Videos  --".to_string(),
+        ];
+        replace_line_dir_size(&mut lines, &base, &base.join("Fotos"), "1.5 GB");
+        replace_line_dir_size(&mut lines, &base, &base.join("Videos"), "110.0 GB");
+        assert_eq!(lines[0], "[D] Fotos  1.5 GB");
+        assert_eq!(lines[1], "[F] notas.txt  12 B", "file rows untouched");
+        assert_eq!(lines[2], "[D] Videos  110.0 GB");
+
+        let size = FolderSize { bytes: 130, count: 6, mtime: None };
+        assert_eq!(preview_dir_title("Fotos", &size), "📁 Fotos/  ·  130 B  ·  6 ítems");
     }
 }
